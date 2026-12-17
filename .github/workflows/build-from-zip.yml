@@ -111,11 +111,20 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Android SDK (cmdline-tools, лицензии)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+
       - name: Android SDK 35
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          SDKM="$(command -v sdkmanager || true)"
+          [ -n "$SDKM" ] || SDKM="$(ls "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)"
+          test -x "$SDKM" || { echo "::error::sdkmanager не найден"; exit 1; }
+          echo "sdkmanager: $SDKM"
+          (yes || true) | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" > /dev/null
 
       - name: Gradle cache
         uses: gradle/actions/setup-gradle@v4
