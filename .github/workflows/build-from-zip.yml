@@ -1,0 +1,159 @@
+# CHUTZPAH — приёмник ZIP. Ставится в репозиторий ОДИН РАЗ как .github/workflows/build-from-zip.yml
+# (GitHub не запускает workflow, лежащие внутри ZIP). Дальше достаточно загрузить upload.zip в корень репозитория.
+name: Build CHUTZPAH from ZIP
+
+on:
+  push:
+    paths:
+      - 'upload.zip'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Тег Release с файлом upload.zip (пусто = взять upload.zip из репозитория)'
+        required: false
+        default: ''
+      asset_name:
+        description: 'Имя ZIP-файла в Release'
+        required: false
+        default: 'upload.zip'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chutzpah-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout (для upload.zip)
+        uses: actions/checkout@v4
+
+      - name: Получить ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+          ASSET_NAME: ${{ github.event.inputs.asset_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/in"
+          if [ -n "${RELEASE_TAG:-}" ]; then
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "${ASSET_NAME:-upload.zip}" --dir "$RUNNER_TEMP/in" --clobber
+            ZIP="$RUNNER_TEMP/in/${ASSET_NAME:-upload.zip}"
+          else
+            test -f upload.zip || { echo "::error::upload.zip не найден в корне репозитория"; exit 1; }
+            ZIP="$GITHUB_WORKSPACE/upload.zip"
+          fi
+          test -f "$ZIP" || { echo "::error::ZIP не получен"; exit 1; }
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          ls -l "$ZIP"
+
+      - name: Безопасная распаковка и поиск корня Gradle
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, stat, sys, zipfile, pathlib
+          zp = os.environ["ZIP"]
+          dest = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "_project"
+          MAX_TOTAL = 700 * 1024 * 1024
+          MAX_FILES = 5000
+          with zipfile.ZipFile(zp) as z:
+              infos = z.infolist()
+              if len(infos) > MAX_FILES:
+                  sys.exit("слишком много файлов в ZIP")
+              total = sum(i.file_size for i in infos)
+              if total > MAX_TOTAL:
+                  sys.exit("слишком большой объём после распаковки")
+              for i in infos:
+                  n = i.filename
+                  if n.startswith("/") or "\\" in n or ".." in pathlib.PurePosixPath(n).parts or (len(n) > 1 and n[1] == ":"):
+                      sys.exit("небезопасный путь в ZIP: " + n)
+                  mode = (i.external_attr >> 16) & 0xFFFF
+                  if mode and stat.S_ISLNK(mode):
+                      sys.exit("symlink запрещён: " + n)
+              z.extractall(dest)
+              for i in infos:  # сохранить исполняемый бит (gradlew)
+                  mode = (i.external_attr >> 16) & 0xFFFF
+                  if mode & 0o111 and not i.is_dir():
+                      os.chmod(dest / i.filename, 0o755)
+          cands = [p.parent for p in dest.rglob("settings.gradle.kts") if len(p.relative_to(dest).parts) <= 3]
+          cands += [p.parent for p in dest.rglob("settings.gradle") if len(p.relative_to(dest).parts) <= 3]
+          cands = sorted(set(cands))
+          if len(cands) != 1:
+              sys.exit("ожидался ровно один корень Gradle, найдено: %s" % [str(c) for c in cands])
+          root = cands[0]
+          for need in ("gradlew", "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties", "gradle.properties"):
+              if not (root / need).is_file():
+                  sys.exit("в проекте нет " + need)
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("PROJECT_ROOT=%s\n" % root)
+          print("Корень Gradle:", root)
+          PY
+
+      - name: Версия из проекта
+        run: |
+          set -euo pipefail
+          VER=$(grep -E '^chutzpah\.versionName=' "$PROJECT_ROOT/gradle.properties" | head -1 | cut -d= -f2 | tr -d '[:space:]')
+          echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::неверная versionName: $VER"; exit 1; }
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "Версия: $VER"
+
+      - name: Проверка Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK 35
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" > /dev/null
+
+      - name: Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Сборка (тесты + assembleDebug)
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Имя APK и проверка содержимого
+        run: |
+          set -euo pipefail
+          SRC=$(find "$PROJECT_ROOT/app/build/outputs/apk/debug" -name '*.apk' | head -1)
+          test -n "$SRC" || { echo "::error::APK не найден"; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          OUT="$GITHUB_WORKSPACE/out/CHUTZPAH_v${VER}.apk"
+          cp "$SRC" "$OUT"
+          SPRITES=$(unzip -l "$OUT" | grep -c 'assets/assets/sprites/.*\.webp' || true)
+          REFS=$(unzip -l "$OUT" | grep -c 'assets/assets/\(references\|sheets\)' || true)
+          echo "webp-спрайтов в APK: $SPRITES (ожидается 169); референсов/листов: $REFS (ожидается 0)"
+          [ "$SPRITES" -eq 169 ] && [ "$REFS" -eq 0 ] || { echo "::error::состав assets не соответствует ожиданию"; exit 1; }
+          ls -l "$OUT"
+
+      - name: Артефакт APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CHUTZPAH_v${{ env.VER }}
+          path: out/CHUTZPAH_v${{ env.VER }}.apk
+          if-no-files-found: error
+
+      - name: Лог сборки (при любом исходе)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            _project/**/build/reports/**
+          if-no-files-found: ignore
